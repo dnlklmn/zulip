@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Check that a sitemap lists exactly the indexable pages of a site.
+
+For every URL in the sitemap, this checks that the page:
+
+- is on the expected host, over https,
+- returns 200 without redirecting,
+- has a rel=canonical link pointing at itself,
+- is not marked noindex (via <meta name="robots"> or X-Robots-Tag).
+
+With --crawl, it also follows links from the start page to find
+indexable pages that the sitemap is missing.
+
+Needs Python 3.10+ and nothing else; it only makes GET requests, at
+most --workers (default 4) at a time.
+
+Usage:
+    python3 check-sitemap.py https://zulip.com/sitemap.xml --crawl
+    python3 check-sitemap.py --urls-file urls.txt
+    python3 check-sitemap.py http://zulipdev.com:9991/sitemap.xml \\
+        --fetch-from http://zulipdev.com:9991
+
+Output: one FAIL block per problem URL, one MISSING line per
+indexable page the sitemap lacks, then a summary. Exits 1 if
+anything was reported.
+
+- "redirects (301) to ...": list the redirect target instead.
+- "HTTP 404": the page doesn't exist (or isn't deployed yet).
+- "no rel=canonical": the page should get a canonical tag.
+- "canonical is ...": the page says another URL is the real one;
+  list that URL instead.
+- "marked noindex": the page asks not to be indexed; remove it.
+- MISSING: an indexable page that the sitemap should probably list.
+"""
+
+import argparse
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from urllib.error import HTTPError, URLError
+from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+SITEMAP_NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+USER_AGENT = "zulip-check-sitemap"
+
+# Paths that are never pages, so the crawler doesn't fetch them.
+CRAWL_SKIP_PREFIXES = (
+    "/accounts/",
+    "/api/v1/",
+    "/apps/download/",
+    "/json/",
+    "/login/",
+    "/new/",
+    "/register/",
+    "/static/",
+    "/user_avatars/",
+    "/user_uploads/",
+)
+
+
+class NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+opener = build_opener(NoRedirectHandler)
+
+
+class PageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.canonical: str | None = None
+        self.robots: list[str] = []
+        self.links: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = {name: value or "" for name, value in attrs}
+        if tag == "link" and "canonical" in attributes.get("rel", "").split():
+            self.canonical = attributes.get("href")
+        elif tag == "meta" and attributes.get("name", "").lower() == "robots":
+            self.robots.append(attributes.get("content", "").lower())
+        elif tag == "a" and "href" in attributes:
+            self.links.append(attributes["href"])
+
+
+@dataclass
+class PageResult:
+    url: str
+    status: int | None = None
+    location: str | None = None
+    canonical: str | None = None
+    noindex: bool = False
+    links: list[str] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def indexable(self) -> bool:
+        return (
+            self.status == 200
+            and self.canonical == self.url
+            and not self.noindex
+            and self.error is None
+        )
+
+
+def fetch(url: str, timeout: float) -> tuple[int, dict[str, str], bytes]:
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, dict(response.headers), response.read()
+    except HTTPError as e:
+        return e.code, dict(e.headers), b""
+
+
+def check_page(url: str, timeout: float, fetch_from: str | None = None) -> PageResult:
+    result = PageResult(url=url)
+    fetch_url = url
+    if fetch_from is not None:
+        parts = urlsplit(url)
+        fetch_url = fetch_from.rstrip("/") + url.removeprefix(f"{parts.scheme}://{parts.netloc}")
+    try:
+        status, headers, body = fetch(fetch_url, timeout)
+    except (URLError, TimeoutError) as e:
+        result.error = str(e)
+        return result
+    result.status = status
+    result.location = headers.get("Location")
+    if "noindex" in headers.get("X-Robots-Tag", "").lower():
+        result.noindex = True
+    if status != 200 or "html" not in headers.get("Content-Type", ""):
+        return result
+
+    parser = PageParser()
+    parser.feed(body.decode("utf-8", errors="replace"))
+    result.canonical = parser.canonical
+    result.noindex = result.noindex or any("noindex" in content for content in parser.robots)
+    result.links = parser.links
+    return result
+
+
+def read_sitemap(url: str, timeout: float) -> list[str]:
+    """Return the page URLs in a sitemap, following sitemap index files."""
+    status, _headers, body = fetch(url, timeout)
+    if status != 200:
+        raise RuntimeError(f"{url} returned HTTP {status}")
+    root = ET.fromstring(body)
+    locations = [loc.text.strip() for loc in root.iter(f"{SITEMAP_NAMESPACE}loc") if loc.text]
+    if root.tag == f"{SITEMAP_NAMESPACE}sitemapindex":
+        urls = []
+        for child_sitemap in locations:
+            urls += read_sitemap(child_sitemap, timeout)
+        return urls
+    return locations
+
+
+def problems_for(result: PageResult, host: str) -> list[str]:
+    problems = []
+    parts = urlsplit(result.url)
+    if parts.scheme != "https":
+        problems.append("not https")
+    if parts.netloc != host:
+        problems.append(f"host is {parts.netloc}, expected {host}")
+    if result.error is not None:
+        problems.append(f"fetch failed: {result.error}")
+    elif result.status in (301, 302, 303, 307, 308):
+        problems.append(f"redirects ({result.status}) to {result.location}")
+    elif result.status != 200:
+        problems.append(f"HTTP {result.status}")
+    else:
+        if result.canonical is None:
+            problems.append("no rel=canonical")
+        elif result.canonical != result.url:
+            problems.append(f"canonical is {result.canonical}")
+        if result.noindex:
+            problems.append("marked noindex")
+    return problems
+
+
+def crawlable_links(result: PageResult, host: str) -> Iterable[str]:
+    for href in result.links:
+        url, _fragment = urldefrag(urljoin(result.url, href))
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.netloc != host or parts.query:
+            continue
+        if parts.path.startswith(CRAWL_SKIP_PREFIXES):
+            continue
+        yield url
+
+
+def crawl(start_url: str, host: str, max_pages: int, workers: int, timeout: float) -> list[str]:
+    """Return the indexable pages reachable by links from start_url."""
+    seen = {start_url}
+    frontier = [start_url]
+    indexable = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        while frontier and len(seen) <= max_pages:
+            results = list(executor.map(lambda url: check_page(url, timeout), frontier))
+            frontier = []
+            for result in results:
+                if result.indexable:
+                    indexable.append(result.url)
+                for url in crawlable_links(result, host):
+                    if url not in seen and len(seen) < max_pages:
+                        seen.add(url)
+                        frontier.append(url)
+    if len(seen) >= max_pages:
+        print(f"Warning: stopped crawling at --max-pages={max_pages}.", file=sys.stderr)
+    return indexable
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("sitemap_url", nargs="?", help="URL of the sitemap or sitemap index")
+    source.add_argument("--urls-file", help="check URLs from a file, one per line, instead")
+    parser.add_argument("--host", default="zulip.com", help="expected host (default: zulip.com)")
+    parser.add_argument(
+        "--crawl", action="store_true", help="also report indexable pages missing from the list"
+    )
+    parser.add_argument("--max-pages", type=int, default=3000, help="crawl limit (default: 3000)")
+    parser.add_argument("--workers", type=int, default=4, help="parallel requests (default: 4)")
+    parser.add_argument("--timeout", type=float, default=30, help="seconds per request")
+    parser.add_argument(
+        "--fetch-from",
+        help="fetch pages from this origin instead, e.g. http://zulipdev.com:9991",
+    )
+    args = parser.parse_args()
+
+    if args.urls_file:
+        with open(args.urls_file) as f:
+            urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    else:
+        urls = read_sitemap(args.sitemap_url, args.timeout)
+    print(f"Checking {len(urls)} URLs.")
+
+    failures = 0
+    duplicates = sorted({url for url in urls if urls.count(url) > 1})
+    for url in duplicates:
+        print(f"FAIL {url}\n     listed more than once")
+        failures += 1
+
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        results = executor.map(
+            lambda url: check_page(url, args.timeout, args.fetch_from), dict.fromkeys(urls)
+        )
+        for result in results:
+            problems = problems_for(result, args.host)
+            if problems:
+                failures += 1
+                print(f"FAIL {result.url}")
+                for problem in problems:
+                    print(f"     {problem}")
+
+    missing: list[str] = []
+    if args.crawl:
+        print(f"Crawling https://{args.host}/ for pages missing from the list.")
+        found = crawl(f"https://{args.host}/", args.host, args.max_pages, args.workers, args.timeout)
+        missing = sorted(set(found) - set(urls))
+        for url in missing:
+            print(f"MISSING {url}")
+
+    print(f"\n{len(urls)} URLs checked, {failures} with problems, {len(missing)} missing.")
+    return 1 if failures or missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
